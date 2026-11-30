@@ -11,51 +11,6 @@ actor ToolExecutionBridge {
 
     // MARK: - Process Execution Helpers
 
-    /// Waits for a process to exit without blocking the calling thread.
-    /// Uses the process's termination handler with a checked continuation.
-    @concurrent
-    private static func waitForProcessAsync(_ process: Process) async {
-        await withCheckedContinuation { continuation in
-            // Use a lock-protected flag to ensure we only resume once
-            let state = OSAllocatedUnfairLock(initialState: false)
-
-            process.terminationHandler = { _ in
-                // Only resume if we haven't already
-                let shouldResume = state.withLock { resumed -> Bool in
-                    if !resumed {
-                        resumed = true
-                        return true
-                    }
-                    return false
-                }
-                if shouldResume {
-                    continuation.resume()
-                }
-            }
-
-            // Race condition check: if the process already exited before we set the handler,
-            // the handler won't fire. Check isRunning after setting the handler.
-            if !process.isRunning {
-                let shouldResume = state.withLock { resumed -> Bool in
-                    if !resumed {
-                        resumed = true
-                        return true
-                    }
-                    return false
-                }
-                if shouldResume {
-                    continuation.resume()
-                }
-            }
-        }
-    }
-
-    /// Reads all data from a file handle asynchronously.
-    /// Runs the blocking read on a background thread.
-    @concurrent
-    private static func readDataAsync(from handle: FileHandle) async -> Data {
-        handle.readDataToEndOfFile()
-    }
     private struct CapturedProcess: Sendable {
         let stdout: String
         let stderr: String
@@ -77,16 +32,17 @@ actor ToolExecutionBridge {
         let stderr = Pipe()
         process.standardOutput = stdout
         process.standardError = stderr
+        let processExit = ProcessExit(process: process)
         try process.run()
 
         // Both pipes must be drained while the process is running. A writer
         // blocked on a full pipe cannot reach its termination handler.
-        async let stdoutData = readDataAsync(from: stdout.fileHandleForReading)
-        async let stderrData = readDataAsync(from: stderr.fileHandleForReading)
+        async let stdoutData = ProcessPipe.readAll(from: stdout.fileHandleForReading)
+        async let stderrData = ProcessPipe.readAll(from: stderr.fileHandleForReading)
         let completion = await withTaskCancellationHandler {
             await withTaskGroup(of: ProcessCompletion.self) { group in
                 group.addTask {
-                    await waitForProcessAsync(process)
+                    await processExit.wait()
                     return .exited
                 }
                 group.addTask {

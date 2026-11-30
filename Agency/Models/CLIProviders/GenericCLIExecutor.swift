@@ -4,52 +4,6 @@ import os.log
 /// Generic executor that runs any CLI provider.
 struct GenericCLIExecutor: AgentExecutor {
 
-    // MARK: - Process Execution Helpers
-
-    /// Waits for a process to exit without blocking the calling thread.
-    /// Uses the process's termination handler with a checked continuation.
-    @concurrent
-    private static func waitForProcessAsync(_ process: Process) async {
-        await withCheckedContinuation { continuation in
-            // Use a lock-protected flag to ensure we only resume once
-            let state = OSAllocatedUnfairLock(initialState: false)
-
-            process.terminationHandler = { _ in
-                // Only resume if we haven't already
-                let shouldResume = state.withLock { resumed -> Bool in
-                    if !resumed {
-                        resumed = true
-                        return true
-                    }
-                    return false
-                }
-                if shouldResume {
-                    continuation.resume()
-                }
-            }
-
-            // Race condition check: if the process already exited before we set the handler,
-            // the handler won't fire. Check isRunning after setting the handler.
-            if !process.isRunning {
-                let shouldResume = state.withLock { resumed -> Bool in
-                    if !resumed {
-                        resumed = true
-                        return true
-                    }
-                    return false
-                }
-                if shouldResume {
-                    continuation.resume()
-                }
-            }
-        }
-    }
-
-    /// Reads all data from a file handle asynchronously.
-    @concurrent
-    private static func readDataAsync(from handle: FileHandle) async -> Data {
-        handle.readDataToEndOfFile()
-    }
     private static let logger = Logger(subsystem: "dev.agency.app", category: "GenericCLIExecutor")
 
     private let provider: any AgentCLIProvider
@@ -198,9 +152,10 @@ struct GenericCLIExecutor: AgentExecutor {
         process.standardError = stderrPipe
 
         // Launch before starting readers so a failed launch cannot leave one blocked on a pipe.
+        let processExit = ProcessExit(process: process)
         try process.run()
         // Drain stderr while the CLI is still running; a full pipe otherwise prevents it from exiting.
-        async let stderrData = Self.readDataAsync(from: stderrPipe.fileHandleForReading)
+        async let stderrData = ProcessPipe.readAll(from: stderrPipe.fileHandleForReading)
 
         let streamParser = provider.streamParser
 
@@ -210,9 +165,7 @@ struct GenericCLIExecutor: AgentExecutor {
             var lineBuffer = Data()
             var messageCount = 0
 
-            while !Task.isCancelled {
-                let data = handle.availableData
-                if data.isEmpty { break }
+            for await data in ProcessPipe.chunks(from: handle) {
 
                 for byte in data {
                     if byte == 0x0A { // newline
@@ -254,7 +207,7 @@ struct GenericCLIExecutor: AgentExecutor {
 
         // Wait for process with cancellation support - non-blocking
         await withTaskCancellationHandler {
-            await Self.waitForProcessAsync(process)
+            await processExit.wait()
         } onCancel: {
             if process.isRunning { process.terminate() }
         }
