@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import os.log
 
@@ -55,6 +56,80 @@ actor ToolExecutionBridge {
     private static func readDataAsync(from handle: FileHandle) async -> Data {
         handle.readDataToEndOfFile()
     }
+    private struct CapturedProcess: Sendable {
+        let stdout: String
+        let stderr: String
+        let status: Int32
+        let didTimeOut: Bool
+    }
+
+    private enum ProcessCompletion: Sendable {
+        case exited, timedOut, cancelled
+    }
+
+    @concurrent
+    private static func capture(
+        _ process: Process,
+        timeout: TimeInterval
+    ) async throws -> CapturedProcess {
+        try Task.checkCancellation()
+        let stdout = Pipe()
+        let stderr = Pipe()
+        process.standardOutput = stdout
+        process.standardError = stderr
+        try process.run()
+
+        // Both pipes must be drained while the process is running. A writer
+        // blocked on a full pipe cannot reach its termination handler.
+        async let stdoutData = readDataAsync(from: stdout.fileHandleForReading)
+        async let stderrData = readDataAsync(from: stderr.fileHandleForReading)
+        let completion = await withTaskCancellationHandler {
+            await withTaskGroup(of: ProcessCompletion.self) { group in
+                group.addTask {
+                    await waitForProcessAsync(process)
+                    return .exited
+                }
+                group.addTask {
+                    do {
+                        try await Task.sleep(for: .seconds(max(timeout, 0)))
+                        return .timedOut
+                    } catch {
+                        return .cancelled
+                    }
+                }
+
+                let completion = await group.next() ?? .cancelled
+                group.cancelAll()
+                if completion != .exited, process.isRunning {
+                    process.terminate()
+                    // Give a normally attached subprocess time to exit before
+                    // escalating a timeout or a cancelled wait.
+                    try? await Task.sleep(for: .milliseconds(250))
+                    if process.isRunning {
+                        let pid = process.processIdentifier
+                        if pid > 0 {
+                            // Signal the owned process group only if its leader
+                            // is the child; otherwise target the child alone.
+                            _ = Darwin.kill(getpgid(pid) == pid ? -pid : pid, SIGKILL)
+                        }
+                    }
+                }
+                return completion
+            }
+        } onCancel: {
+            if process.isRunning { process.terminate() }
+        }
+
+        let result = CapturedProcess(
+            stdout: String(decoding: await stdoutData, as: UTF8.self),
+            stderr: String(decoding: await stderrData, as: UTF8.self),
+            status: process.terminationStatus,
+            didTimeOut: completion == .timedOut
+        )
+        try Task.checkCancellation()
+        return result
+    }
+
     private static let logger = Logger(subsystem: "dev.agency.app", category: "ToolExecutionBridge")
 
     /// Result of a tool execution.
@@ -464,60 +539,14 @@ actor ToolExecutionBridge {
             process.arguments = ["-c", command]
             process.currentDirectoryURL = projectRoot
 
-            let stdout = Pipe()
-            let stderr = Pipe()
-            process.standardOutput = stdout
-            process.standardError = stderr
-
-            try process.run()
-
-            // Wait with timeout using Task race
-            let timedOut = await withTaskGroup(of: Bool.self) { group in
-                group.addTask {
-                    // Wait for process
-                    while process.isRunning {
-                        try? await Task.sleep(for: .milliseconds(100))
-                    }
-                    return false
-                }
-
-                group.addTask {
-                    // Timeout
-                    try? await Task.sleep(for: .seconds(timeoutSeconds))
-                    return true
-                }
-
-                // Return first completed
-                let result = await group.next() ?? false
-                group.cancelAll()
-
-                if result {
-                    // Timeout occurred - terminate process
-                    process.terminate()
-                    // Give it a moment, then force kill
-                    try? await Task.sleep(for: .seconds(1))
-                    if process.isRunning {
-                        process.interrupt()
-                    }
-                }
-
-                return result
-            }
-
-            if timedOut {
+            let captured = try await Self.capture(process, timeout: timeoutSeconds)
+            if captured.didTimeOut {
                 return .error("Command timed out after \(Int(timeoutSeconds)) seconds")
             }
 
-            // Read output asynchronously without blocking
-            async let stdoutData = Self.readDataAsync(from: stdout.fileHandleForReading)
-            async let stderrData = Self.readDataAsync(from: stderr.fileHandleForReading)
-
-            let stdoutStr = String(data: await stdoutData, encoding: .utf8) ?? ""
-            let stderrStr = String(data: await stderrData, encoding: .utf8) ?? ""
-
-            var output = stdoutStr
-            if !stderrStr.isEmpty {
-                output += "\n[stderr]\n" + stderrStr
+            var output = captured.stdout
+            if !captured.stderr.isEmpty {
+                output += "\n[stderr]\n" + captured.stderr
             }
 
             // Truncate if too large
@@ -525,8 +554,8 @@ actor ToolExecutionBridge {
                 output = String(output.prefix(configuration.maxOutputSize)) + "\n... (truncated)"
             }
 
-            if process.terminationStatus != 0 {
-                return .error("Command failed with exit code \(process.terminationStatus):\n\(output)")
+            if captured.status != 0 {
+                return .error("Command failed with exit code \(captured.status):\n\(output)")
             }
 
             return .success(output.isEmpty ? "(no output)" : output)
@@ -578,19 +607,14 @@ actor ToolExecutionBridge {
             process.arguments = ["rg"] + rgArgs
             process.currentDirectoryURL = projectRoot
 
-            let stdout = Pipe()
-            let stderr = Pipe()
-            process.standardOutput = stdout
-            process.standardError = stderr
-
-            try process.run()
-
-            // Wait for process without blocking the actor
-            await Self.waitForProcessAsync(process)
-
-            // Read output asynchronously
-            let stdoutData = await Self.readDataAsync(from: stdout.fileHandleForReading)
-            var output = String(data: stdoutData, encoding: .utf8) ?? ""
+            let captured = try await Self.capture(process, timeout: configuration.timeout)
+            if captured.didTimeOut {
+                return .error("Grep timed out after \(Int(configuration.timeout)) seconds")
+            }
+            if captured.status > 1 {
+                return .error("Grep failed with exit code \(captured.status): \(captured.stderr.prefix(configuration.maxOutputSize))")
+            }
+            var output = captured.stdout
 
             // Truncate if too large
             if output.count > configuration.maxOutputSize {
@@ -639,18 +663,16 @@ actor ToolExecutionBridge {
         process.arguments = ["-c", "find . -path '\(pattern)' -type f 2>/dev/null | head -1000"]
         process.currentDirectoryURL = directory
 
-        let stdout = Pipe()
-        process.standardOutput = stdout
-
-        try process.run()
-
-        // Wait for process without blocking
-        await Self.waitForProcessAsync(process)
-
-        // Read output asynchronously
-        let data = await Self.readDataAsync(from: stdout.fileHandleForReading)
-        let output = String(data: data, encoding: .utf8) ?? ""
+        let captured = try await Self.capture(process, timeout: configuration.timeout)
+        if captured.didTimeOut { throw ProcessCaptureError.globTimeout }
+        let output = captured.stdout
 
         return output.components(separatedBy: .newlines).filter { !$0.isEmpty }
     }
+    private enum ProcessCaptureError: LocalizedError {
+        case globTimeout
+
+        var errorDescription: String? { "Glob command timed out" }
+    }
+
 }
