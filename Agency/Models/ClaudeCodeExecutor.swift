@@ -255,6 +255,11 @@ struct ClaudeCodeExecutor: AgentExecutor {
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
 
+        // Launch before starting readers so a failed launch cannot leave one blocked on a pipe.
+        try process.run()
+        // Drain stderr while the CLI is still running; a full pipe otherwise prevents it from exiting.
+        async let stderrData = Self.readDataAsync(from: stderrPipe.fileHandleForReading)
+
         // Stream stdout as log events, parsing JSON lines
         let streamTask = Task { [streamParser] in
             let handle = stdoutPipe.fileHandleForReading
@@ -306,26 +311,18 @@ struct ClaudeCodeExecutor: AgentExecutor {
             }
         }
 
-        do {
-            try process.run()
-        } catch {
-            streamTask.cancel()
-            throw error
-        }
-
         // Wait for process with cancellation support - non-blocking
         await withTaskCancellationHandler {
             await Self.waitForProcessAsync(process)
         } onCancel: {
-            process.terminate()
+            if process.isRunning { process.terminate() }
         }
 
         // Wait for stream task to complete processing
         await streamTask.value
 
-        // Read stderr asynchronously
-        let stderrData = await Self.readDataAsync(from: stderrPipe.fileHandleForReading)
-        let stderr = String(data: stderrData, encoding: .utf8) ?? ""
+        let stderr = String(data: await stderrData, encoding: .utf8) ?? ""
+        try Task.checkCancellation()
         let stdout = "" // Already streamed
 
         return CLIResult(stdout: stdout, stderr: stderr, exitCode: process.terminationStatus)
